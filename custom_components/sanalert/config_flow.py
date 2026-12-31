@@ -90,19 +90,21 @@ async def _place(hass: HomeAssistant, user_input: dict[str, Any]) -> tuple[dict[
     lon = float(user_input[CONF_LOCATION][CONF_LONGITUDE])
     cell = core.cell_id(lat, lon)
     try:
-        voivodeship = await _voivodeship(hass, cell)
-    except (aiohttp.ClientError, TimeoutError, ValueError, KeyError):
+        grid = await fetch_grid(hass)
+        voivodeship = grid["cells"].get(cell)
+    except (aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError, AttributeError):
         return {}, "cannot_connect"
     if voivodeship is None:
         return {}, "outside_poland"
+    others = core.extra_regions(grid.get("other_voivodeships"), cell, voivodeship)
     return {CONF_LATITUDE: lat, CONF_LONGITUDE: lon, CONF_LANGUAGE: user_input[CONF_LANGUAGE], CONF_CELL: cell,
-            CONF_VOIVODESHIP: voivodeship}, None
+            CONF_VOIVODESHIP: voivodeship, "other_voivodeships": others}, None
 
 
-async def _voivodeship(hass: HomeAssistant, cell: str) -> str | None:
+async def fetch_grid(hass: HomeAssistant) -> dict:
     session = async_get_clientsession(hass)
     async with session.get(GRID_URL, headers={"User-Agent": USER_AGENT},
                            timeout=aiohttp.ClientTimeout(total=15)) as resp:
         resp.raise_for_status()
         grid = await resp.json(content_type=None)
-    return grid["cells"].get(cell)
+    return grid

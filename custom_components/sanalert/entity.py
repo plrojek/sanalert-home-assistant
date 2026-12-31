@@ -23,6 +23,7 @@ class SanAlertEntity(CoordinatorEntity[SanAlertCoordinator]):
         self._cell = conf[CONF_CELL]
         self._voivodeship = conf[CONF_VOIVODESHIP]
         self._language = conf[CONF_LANGUAGE]
+        self._others = (entry.options if CONF_CELL in entry.options else entry.data).get("other_voivodeships")
         self._attr_unique_id = f"{entry.entry_id}_{key}"
         self._attr_translation_key = key
         self._attr_device_info = DeviceInfo(
@@ -39,11 +40,16 @@ class SanAlertEntity(CoordinatorEntity[SanAlertCoordinator]):
     def _summary(self) -> dict[str, Any]:
         # The rules see `current`: no document once it has been held for more than 60 s, whatever this
         # machine's clock says (freshness.py). The notice and the sources stay those of the data held.
-        held = self.coordinator.data
-        s = core.summary(self.coordinator.current, self._cell, self._voivodeship, dt_util.utcnow(), self._language)
-        s.update(notice=core.notice(held, self._language), attribution=core.attribution(held, self._language))
+        held, now = self.coordinator.data, dt_util.utcnow()
+        try:
+            s = core.summary(self.coordinator.current, self._cell, self._voivodeship, now, self._language, self._others)
+            s.update(notice=core.notice(held, self._language), attribution=core.attribution(held, self._language))
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+            # Valid JSON of the wrong shape: no data, as in the local MCP server. An entity that raises keeps
+            # its last level, however old.
+            s = core.summary(None, self._cell, self._voivodeship, now, self._language, self._others)
         return s
 
     @property
     def attribution(self) -> str:
-        return core.attribution(self.coordinator.data, self._language)
+        return self._summary()["attribution"]

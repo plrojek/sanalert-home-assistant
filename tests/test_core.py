@@ -1,6 +1,8 @@
 """The contract's rules for one place (SanAlert's API contract), with no Home Assistant."""
 import datetime as dt
 
+import pytest
+
 from custom_components.sanalert import core
 
 NOW = dt.datetime(2026, 9, 23, 21, 0, tzinfo=dt.timezone.utc)
@@ -8,7 +10,8 @@ NOW = dt.datetime(2026, 9, 23, 21, 0, tzinfo=dt.timezone.utc)
 
 def state(age_s=5, **over):
     doc = {"v": 1, "generated_at": (NOW - dt.timedelta(seconds=age_s)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-           "levels_valid": True, "health": {"status": "ok"}, "cells": {}, "official": [],
+           "levels_valid": True, "health": {"status": "ok", "sources": {n: {"status": "ok"} for n in ("rcb", "rso")}},
+           "cells": {}, "official": [],
            "notice": {"pl": "Nieoficjalny.", "en": "Unofficial.", "uk": "Неофіційний."},
            "attribution": [{"name": "NEPTUN", "url": "https://neptun.in.ua"}]}
     doc.update(over)
@@ -35,6 +38,25 @@ def test_blind_is_not_calm():
     assert core.level(state(age_s=59), "511:156", True, NOW) == "quiet"
     assert core.level(state(health={"status": "degraded"}), "511:156", True, NOW) == "quiet"
     assert core.degraded(state(health={"status": "degraded"}))
+
+
+def without(key):
+    return {k: v for k, v in state().items() if k != key}
+
+
+@pytest.mark.parametrize("doc", [
+    without("cells"), state(cells=None), state(cells=[]), state(cells={"511:156": None}), state(cells={"511:156": "near"}),
+    state(cells={"511:156": {"risk": 60}}), state(cells={"498:151": {"level": "severe"}}),
+    without("v"), state(v=2), without("levels_valid"), state(levels_valid="true"), without("generated_at"),
+    without("health"), state(health="ok"), state(health={"status": "partial"}),
+], ids=["no map", "map null", "map a list", "cell null", "cell a word", "cell with no level", "a level elsewhere we do not know",
+        "no version", "version 2", "no levels_valid", "levels_valid a word", "no time", "no health", "health a word", "health we do not know"])
+def test_a_document_that_cannot_be_read_is_no_data_never_quiet(doc):
+    """Only a cell missing from a map we can read is quiet. Most of these read as quiet until 30.12.2026;
+    the website and the apps refuse the same documents."""
+    got = core.summary(doc, "511:156", "lubelskie", NOW, "pl")
+    assert got["level"] == "no_data" and got["rank"] is None
+    assert got["official"] is None                     # nor does it say that no message is in force
 
 
 def test_outside_poland_is_out_of_range():
@@ -110,10 +132,13 @@ def test_the_official_layer_is_not_told_from_an_old_document_or_a_dead_feed():
     assert not core.official_available(state(health={"status": "ok", "sources": {"rso": {"status": "unknown", "age_s": None}}}), NOW)
     # NEPTUN blind is not RCB blind: the official layer still stands on its own feeds.
     assert core.official_available(state(levels_valid=False, health={"status": "unknown", "sources": {
-        "neptun": {"status": "unknown", "age_s": None}, "rcb": {"status": "ok", "age_s": 30}}}), NOW)
+        "neptun": {"status": "unknown", "age_s": None}, "rcb": {"status": "ok", "age_s": 30}, "rso": {"status": "ok"}}}), NOW)
     # The level sensor says None, not "no message", when it cannot be told.
     assert core.summary(state(age_s=120), "511:156", "lubelskie", NOW, "pl")["official"] is None
     assert core.summary(state(), "511:156", "lubelskie", NOW, "pl")["official"] == []
+    # Nor from a document without its list of messages; its level stands.
+    unlisted = core.summary(without("official"), "511:156", "lubelskie", NOW, "pl")
+    assert unlisted["official"] is None and unlisted["level"] == "quiet"
 
 
 def test_the_reason_in_three_languages():
@@ -124,6 +149,10 @@ def test_the_reason_in_three_languages():
     a = [{"code": "ua_alarm_adjacent", "oblast": "volyn", "raion": "Volodymyrskyi", "threat": "drone"}]
     assert core.explain("pl", "activity", a) == "Alarm w obwodzie wołyńskim za granicą, rejon Volodymyrskyi: zagrożenie dronami."
     assert core.explain("uk", "activity", a) == "Тривога у Волинській області, за кордоном, Volodymyrskyi район: загроза від дронів."
+    a[0]["raion_names"] = {"pl": "włodzimierski", "uk": "Володимирський"}
+    assert "rejon włodzimierski" in core.explain("pl", "activity", a)
+    assert "Володимирський район" in core.explain("uk", "activity", a)
+    assert "Volodymyrskyi raion" in core.explain("en", "activity", a)
     w = [{"code": "area_warning", "kind": "drone", "oblast": "crimea"}]
     assert core.explain("uk", "activity", w) == "Попередження для всього Криму: дрони. Джерело не знає, де вони."
     assert core.explain("en", "no_data", []).startswith("We have no data")
@@ -189,3 +218,73 @@ def test_full_official_messages_only_when_asked():
     assert "text" not in small and set(small) == {"source", "tier", "title", "url", "first_seen"}
     full = core.current_official(state(official=[msg]), "lubelskie", NOW, full=True)[0]
     assert full["text"] == "X" and full["class"] == "other_air" and full["regions_in_force"] == ["lubelskie"] and full["powiats"] == []
+
+
+@pytest.mark.parametrize("odd", [{"v": True}, {"v": 1.0}, {"cells": {"511,156": {"level": "near"}}},
+                                 {"cells": {"0511:156": {"level": "near"}}}])
+def test_only_canonical_cells_can_default_to_quiet(odd):
+    assert core.level(state(**odd), "511:156", True, NOW) == "no_data"
+
+
+def test_an_unreadable_official_layer_leaves_the_level_alone():
+    message = {"source": "rso", "class": "new", "regions": ["lubelskie"]}
+    for doc in (state(health={"status": "ok"}), state(official=[None]), state(official=[{"class": "shelter"}]),
+                state(official=[dict(message, regions=[])]), state(official=[dict(message, regions=None)]),
+                state(official=[dict(message, source=" ")]),
+                state(official=[dict(message, **{"class": None})])):
+        got = core.summary(doc, "511:156", "lubelskie", NOW, "pl")
+        assert got["level"] == "quiet" and got["official"] is None
+    assert core.summary(state(official=[message]), "511:156", "lubelskie", NOW, "pl")["official"]
+
+
+@pytest.mark.parametrize("bad", [{"regions": ["lubelskie "]}, {"regions_in_force": ["Lubelskie"]},
+                                 {"first_seen": "2026-09-23"}, {"first_seen": "2026-09-23T00:01:00"},
+                                 {"updates": [{"seen": "2026-09-23", "ended": False}]}])
+def test_an_indeterminate_alert_cannot_clear_the_official_sensor(bad):
+    msg = {"source": "rcb", "class": "shelter", "regions": ["lubelskie"], "first_seen": NOW.isoformat()}
+    doc = state(official=[msg], cells={"511:156": {"level": "near"}})
+    assert core.summary(doc, "511:156", "lubelskie", NOW, "pl")["official"]
+    msg.update(bad)
+    got = core.summary(doc, "511:156", "lubelskie", NOW, "pl")
+    assert got["level"] == "near" and got["official"] is None
+
+
+def test_regional_warnings_beside_the_cell_owner():
+    for lat, lon, county in [(51.167, 23.070, "0603"), (51.150, 23.025, "0617"), (50.670, 22.330, "0605"),
+                             (51.143, 23.471, "0662"), (51.246, 22.568, "0663")]:
+        cell = core.cell_id(lat, lon)
+        owner = "podkarpackie" if cell == "506:148" else "lubelskie"
+        others = ["lubelskie"] if owner == "podkarpackie" else []
+        alert = {"source": "rcb", "class": "shelter", "title": "Alert", "regions": ["lubelskie"],
+                 "powiats": [county], "date": NOW.date().isoformat(), "cancelled": False, "url": "u",
+                 "first_seen": NOW.isoformat(), "updates": []}
+        out = core.summary(state(official=[alert]), cell, owner, NOW, "en", others)
+        assert bool(out["official"]) == (owner == "lubelskie")
+        assert [m["url"] for m in out["other_voivodeships"].get("lubelskie", [])] == (["u"] if others else [])
+
+
+def test_additive_official_source_keeps_rcb():
+    alert = {"source": "rcb", "class": "shelter", "regions": ["lubelskie"], "first_seen": NOW.isoformat()}
+    doc = state(official=[alert, dict(alert, source="other", first_seen=None)])
+    got = core.summary(doc, "511:156", "lubelskie", NOW, "pl")
+    assert [m["source"] for m in got["official"]] == ["rcb", "other"]
+    assert got["other_voivodeships"] is None
+
+
+def test_official_scope_matches_the_catalog():
+    import json
+    from pathlib import Path
+    project = Path(__file__).resolve().parent.parent
+    root = project.parent.parent
+    catalog = root / "contract" / "copy.v1.json"
+    if not catalog.exists() and not (root / "contract" / "README.md").exists():
+        pytest.skip("The standalone Home Assistant repository ships without the SanAlert copy catalog.")
+    scope = json.loads(catalog.read_text(encoding="utf-8"))["strings"]["haOfficialScope"]
+    for lang in ("pl", "en", "uk"):
+        assert core.summary(state(), "511:156", "lubelskie", NOW, lang)["official_note"] == scope[lang]
+
+
+def test_an_extra_channel_leaves_the_existing_summary_unchanged():
+    doc = state()
+    assert core.summary(dict(doc, cap={"items": [{"id": "extra"}]}), "511:156", "lubelskie", NOW, "pl") == core.summary(
+        doc, "511:156", "lubelskie", NOW, "pl")
