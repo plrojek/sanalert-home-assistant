@@ -11,6 +11,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
+from . import core
 from .const import DOMAIN, SCAN_INTERVAL, STATE_URL, USER_AGENT
 from .freshness import Held
 
@@ -45,9 +46,15 @@ class SanAlertCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
                 if resp.status == 304:
                     return self.data
                 resp.raise_for_status()
-                data = await resp.json(content_type=None)
-                self._etag = resp.headers.get("ETag")
-        except (aiohttp.ClientError, TimeoutError, ValueError) as err:
+                try:
+                    data = await resp.json(content_type=None)
+                except ValueError:
+                    data = None
+                # A received withdrawal ends the reading now. Only failed requests get 60 s.
+                self._etag = resp.headers.get("ETag") if core.levels_valid(data) else None
+                if not core.readable(data):
+                    return None
+        except (aiohttp.ClientError, TimeoutError) as err:
             if not self._failing:
                 _LOGGER.warning("SanAlert state unavailable (%s); the level reads no data after 60 s", err)
             self._failing = True
@@ -55,7 +62,5 @@ class SanAlertCoordinator(DataUpdateCoordinator[dict[str, Any] | None]):
         if self._failing:
             _LOGGER.info("SanAlert state available again")
         self._failing = False
-        if not isinstance(data, dict):
-            return self.data
         self.held.saw(data)
         return data

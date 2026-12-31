@@ -1,0 +1,126 @@
+# Your own actions for one place's level, by the rules of SanAlert's notifications (contract/push.v1.md):
+# a rise to the chosen level or above; the same level not again within the cool-down, unless ten quiet
+# minutes ended the episode; a higher one at once. And blind is not calm: no data has actions of its own.
+# A blueprint has one text for everybody, so each stands in Polish, English and Ukrainian.
+blueprint:
+  name: "SanAlert: poziom i brak danych / level and no data / рівень і відсутність даних"
+  description: |
+    Serwis nieoficjalny. Nie zastępuje syren, Alertu RCB ani komunikatów służb.
+
+    Unofficial service. It does not replace sirens, RCB alerts or instructions from the authorities.
+
+    Неофіційний сервіс. Не замінює сирен, Alert RCB і вказівок служб.
+  domain: automation
+  homeassistant:
+    min_version: 2025.3.0
+  input:
+    level_sensor:
+      name: Poziom / Level / Рівень
+      selector:
+        entity:
+          filter:
+            integration: sanalert
+            domain: sensor
+    from_level:
+      name: Od poziomu / From level / Від рівня
+      default: near
+      selector:
+        select:
+          options:
+            - value: activity
+              label: Aktywność / Activity / Активність
+            - value: approaching
+              label: Zbliża się / Approaching / Наближається
+            - value: near
+              label: Blisko / Near / Близько
+    level_actions:
+      name: Gdy poziom wzrośnie / When the level rises / Коли рівень зросте
+      selector:
+        action:
+    no_data_actions:
+      name: Gdy brak danych / When there is no data / Коли немає даних
+      selector:
+        action:
+    cool_down:
+      name: Nie powtarzaj tego samego poziomu przez / Do not repeat the same level for / Не повторювати той самий рівень протягом
+      default: 20
+      selector:
+        number:
+          min: 0
+          max: 120
+          unit_of_measurement: min
+          mode: box
+
+# One run lasts as long as the cool-down, and itself watches for what may not wait for its end.
+mode: single
+max_exceeded: silent
+
+variables:
+  level_sensor: !input level_sensor
+  from_level: !input from_level
+  from_rank: "{{ ['quiet', 'activity', 'approaching', 'near'].index(from_level) }}"
+  cool_down: !input cool_down
+  started: "{{ as_timestamp(now()) }}"
+  told: -1
+  until_time: 0
+
+triggers:
+  - trigger: state
+    entity_id: !input level_sensor
+    to: [activity, approaching, near, no_data, unavailable]
+  - trigger: event
+    event_type: [homeassistant_started, automation_reloaded]
+
+conditions:
+  - >-
+    {% set rank = state_attr(level_sensor, 'rank') | int(-1) %}
+    {{ states(level_sensor) in ['no_data', 'unavailable'] or
+       (trigger.platform == 'state' and rank >= from_rank and
+        (not trigger.from_state or rank > trigger.from_state.attributes.get('rank') | int(-1))) }}
+
+actions:
+  - repeat:
+      sequence:
+        - variables:
+            rank: "{{ state_attr(level_sensor, 'rank') | int(-1) }}"
+        - if: "{{ rank >= from_rank and rank > told }}"
+          then:
+            - variables:
+                told: "{{ rank }}"
+                until_time: "{{ as_timestamp(now()) + cool_down * 60 }}"
+            - sequence: !input level_actions
+        # A change during the actions is already on the sensor. An outage never changes what we told.
+        - if: "{{ states(level_sensor) in ['no_data', 'unavailable'] }}"
+          then:
+            - wait_template: "{{ states(level_sensor) not in ['no_data', 'unavailable'] }}"
+              timeout: >-
+                {% set since = [started, as_timestamp(states[level_sensor].last_changed)] | max %}
+                {{ [0, since + 120 - as_timestamp(now())] | max }}
+            - if: "{{ not wait.completed }}"
+              then:
+                - sequence: !input no_data_actions
+                - wait_template: "{{ states(level_sensor) not in ['no_data', 'unavailable'] }}"
+            - variables:
+                told: "{{ -1 if as_timestamp(now()) >= until_time else told }}"
+        - if: "{{ state_attr(level_sensor, 'rank') | int(-1) < [told + 1, from_rank] | max }}"
+          then:
+            - if: "{{ as_timestamp(now()) >= until_time }}"
+              then:
+                - stop: Cool-down over
+            - wait_for_trigger:
+                - trigger: state
+                  entity_id: !input level_sensor
+                  to: null
+              timeout: "{{ [0, until_time - as_timestamp(now())] | max }}"
+            - if: "{{ not wait.completed }}"
+              then:
+                - stop: Cool-down over
+            # Count quiet on exit, including a rise exactly ten minutes later.
+            - variables:
+                told: >-
+                  {% set before = wait.trigger.from_state %}
+                  {% set quiet = before.attributes.get('quiet_since', as_timestamp(before.last_changed))
+                                 if before and before.state == 'quiet' else none %}
+                  {{ -1 if as_timestamp(now()) >= until_time or
+                     (quiet is number and as_timestamp(now()) - quiet >= 600) else told }}
+      until: "{{ false }}"

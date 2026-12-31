@@ -6,6 +6,7 @@ from typing import Any
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import SanAlertConfigEntry, core
@@ -18,6 +19,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: SanAlertConfigEntry,
 
 
 class SanAlertLevelSensor(SanAlertEntity, SensorEntity):
+    _quiet_since: float | None = None
     _attr_device_class = SensorDeviceClass.ENUM
     _attr_options = list(core.STATES)
     # How old the data is reaches an automation (rule 2) without a database row every 10 s: these two
@@ -33,5 +35,12 @@ class SanAlertLevelSensor(SanAlertEntity, SensorEntity):
         s = self._summary()
         # The level is the state itself. `data_age_s` and `generated_at` stay, out of the recorder
         # (`_unrecorded_attributes`); rule 2 still turns an old document into "no_data" (core.level).
-        s.pop("level")
+        # A silent UA feed can interrupt the quiet clock without changing the level.
+        sources = (self.coordinator.current or {}).get("health", {}).get("sources")
+        ua = sources.get("ua_alarms") if isinstance(sources, dict) else None
+        if s.pop("level") == "quiet" and isinstance(ua, dict) and ua.get("status") in ("ok", "degraded"):
+            self._quiet_since = self._quiet_since or dt_util.utcnow().timestamp()
+        else:
+            self._quiet_since = None
+        s["quiet_since"] = self._quiet_since
         return s

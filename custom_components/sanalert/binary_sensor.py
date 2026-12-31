@@ -14,9 +14,8 @@ from typing import Any
 from homeassistant.components.binary_sensor import BinarySensorEntity
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.util import dt as dt_util
 
-from . import SanAlertConfigEntry, core
+from . import SanAlertConfigEntry
 from .entity import SanAlertEntity
 
 
@@ -29,7 +28,7 @@ class SanAlertOfficialSensor(SanAlertEntity, BinarySensorEntity):
 
     @property
     def available(self) -> bool:
-        return core.official_available(self.coordinator.current, dt_util.utcnow())
+        return self._summary()["official"] is not None
 
     @property
     def is_on(self) -> bool:
@@ -39,5 +38,6 @@ class SanAlertOfficialSensor(SanAlertEntity, BinarySensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         s = self._summary()
         tiers = [m["tier"] for m in s["official"] or [] if m["tier"]]
-        return {"messages": s["official"] or [], "highest_rcb_tier": max(tiers) if tiers else None,
+        return {"official_note": s["official_note"], "other_voivodeships": s["other_voivodeships"],
+                "messages": s["official"] or [], "highest_rcb_tier": max(tiers) if tiers else None,
                 "voivodeship": s["voivodeship"], "notice": s["notice"]}
